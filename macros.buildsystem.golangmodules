@@ -4,11 +4,58 @@
 # SPDX-License-Identifier: MIT
 
 # Example buildsystem for go modules
+
+%__go_prep_modules %{_rpmconfigdir}/go-rpm-prep-modules
+
+# Local paths of all Sources whose URL is a Go module proxy ZIP (".../@v/VERSION.zip").
+%__go_module_sources %{lua:
+  for _, num in ipairs(source_nums) do
+    if rpm.expand("%{SOURCEURL" .. num .. "}"):match("/@v/[^/#]+%.zip") then
+      print(rpm.expand("%{shescape:%{SOURCE" .. num .. "}} "))
+    end
+  end
+}
+
+# Module proxy ZIPs keep their files below MODULE@VERSION/, and one spec may
+# combine several independently released modules of a repository. If any Source
+# is such a ZIP, place every module at its import path relative to
+# %{go_import_path}, which becomes the build directory, then apply all patches
+# from there. The other stages need no changes for multiple modules.
+# Use these ZIPs to combine modules; a package of one module normally keeps the
+# upstream archive as its Source.
+#   - Module paths must be %{go_import_path} itself or below it.
+#   - License files are collected as _go_licenses/MODULE/FILE. Use
+#     "%license _go_licenses/*" when several modules ship the same file name.
+#   - BuildOption(prep) is passed to %autopatch after -p1.
+#   - Nested modules still need go_submodules entries for their versions.
+#   - Source0 must be a module ZIP too. Another archive there is an error, as it
+#     would not be unpacked. Later Sources of other kinds are left to the spec.
+# Specs without such a Source keep using %autosetup.
+%buildsystem_golangmodules_prep() %{lua:
+  -- Macro files consume backslash escapes, so spell the newline explicitly.
+  local newline = string.char(10)
+  local options = rpm.expand("%{?*}")
+  local modules = rpm.expand("%{__go_module_sources}")
+  if modules:match("%S") then
+    local primary = rpm.expand("%{?SOURCEURL0}")
+    if primary ~= "" and not primary:match("/@v/[^/#]+%.zip") then
+      rpm.expand("%{error:golangmodules: Source0 must be a Go module proxy ZIP when another Source is one: " .. primary .. "}")
+    end
+    print(rpm.expand("%setup -q -c -T") .. newline)
+    print(rpm.expand("%{__go_prep_modules} %{shescape:%{go_import_path}} ") .. modules .. newline)
+    if #patches > 0 then
+      print(rpm.expand("%autopatch -p1 " .. options) .. newline)
+    end
+  else
+    print(rpm.expand("%autosetup -C -p1 " .. options) .. newline)
+  end
+}
 %buildsystem_golangmodules_conf() %nil
 %buildsystem_golangmodules_build() %nil
 %buildsystem_golangmodules_install() %{expand:\\\
   %__install -d %{buildroot}%{go_sys_gopath}/%{go_import_path} ; \\\
   %__cp -a . %{buildroot}%{go_sys_gopath}/%{go_import_path} ; \\\
+  %__rm -rf %{buildroot}%{go_sys_gopath}/%{go_import_path}/_go_licenses ; \\\
   %go_generate_provides -i %{go_import_path} -v %{version} \\\
 }
 %buildsystem_golangmodules_check(-) %{expand:\\\

@@ -1,0 +1,75 @@
+#!/usr/bin/bash
+# SPDX-FileCopyrightText: (C) 2026 Institute of Software, Chinese Academy of Sciences (ISCAS)
+# SPDX-FileCopyrightText: (C) 2026 openRuyi Project Contributors
+#
+# SPDX-License-Identifier: MIT
+
+# Assemble Go module proxy ZIPs into one source tree rooted at an import path.
+#
+#   go-rpm-prep-modules IMPORT_PATH ZIP...
+#
+# Every file in a module ZIP is stored below "MODULE@VERSION/". This removes
+# that prefix and places each module where it belongs relative to IMPORT_PATH,
+# which maps to the current directory. License files are also collected as
+# _go_licenses/MODULE/FILE so that equally named files of several modules can
+# all be packaged; go tooling ignores directories with a leading underscore.
+
+set -euo pipefail
+export LC_ALL=C
+
+fail() {
+    printf 'go-rpm-prep-modules: %s\n' "$*" >&2
+    exit 1
+}
+
+[ "$#" -ge 2 ] || fail 'usage: go-rpm-prep-modules IMPORT_PATH ZIP...'
+import_path=$1
+shift
+
+[ ! -e _go_licenses ] || fail '_go_licenses already exists'
+work=$(mktemp -d -p .)
+trap 'rm -rf "$work"' EXIT
+
+for zip in "$@"; do
+    unzip -Z1 "$zip" >"$work/names" || fail "cannot list $zip"
+    # A module path cannot contain "@", so the first one ends it.
+    IFS= read -r first <"$work/names" || fail "empty archive: $zip"
+    module=${first%%@*}
+    version=${first#*@}
+    version=${version%%/*}
+    prefix=$module@$version/
+    [ "$first" != "$module" ] && [ "${first#"$prefix"}" != "$first" ] ||
+        fail "not a Go module ZIP: $zip"
+    case $module in
+        "$import_path") dest=. ;;
+        "$import_path"/*) dest=${module#"$import_path"/} ;;
+        *) fail "module $module is not below go_import_path $import_path" ;;
+    esac
+
+    # Never let one module silently overwrite the files of another.
+    while IFS= read -r name; do
+        file=${name#"$prefix"}
+        [ "$file" != "$name" ] || fail "unexpected path in $zip: $name"
+        case $file in ''|*/) continue ;; esac
+        [ ! -e "$dest/$file" ] ||
+            fail "$module@$version overwrites $dest/$file of another module"
+    done <"$work/names"
+
+    unzip -q "$zip" -d "$work/zip" || fail "cannot extract $zip"
+    mkdir -p "$dest"
+    cp -a "$work/zip/$prefix." "$dest/"
+
+    (
+        cd "$work/zip/$prefix"
+        find . -type d \( -name testdata -o -name _\* \) -prune -o -type f \
+            \( -iname 'license*' -o -iname 'licence*' -o -iname 'copying*' \
+               -o -iname 'notice*' -o -iname 'copyright*' -o -iname 'patents*' \) \
+            ! -name '*.go' -print0
+    ) >"$work/licenses"
+    while IFS= read -r -d '' file; do
+        install -D -p -m 0644 "$work/zip/$prefix$file" "_go_licenses/$module/${file#./}"
+    done <"$work/licenses"
+
+    rm -rf "$work/zip"
+    printf 'go-rpm-prep-modules: %s@%s -> %s\n' "$module" "$version" "$dest"
+done
