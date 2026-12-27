@@ -1,0 +1,188 @@
+#!/usr/bin/bash
+# SPDX-FileCopyrightText: (C) 2026 Institute of Software, Chinese Academy of Sciences (ISCAS)
+# SPDX-FileCopyrightText: (C) 2026 openRuyi Project Contributors
+#
+# SPDX-License-Identifier: MIT
+
+# Print the go(...) dependencies of a Go source tree without network access and
+# without needing the dependencies to be installed.
+
+set -euo pipefail
+export LC_ALL=C
+
+usage() {
+    cat >&2 <<USAGE
+Usage: $0 buildrequires -i PATH [-C DIR] [-t TAGS]
+       $0 requires -i PATH --packages FILE [-C DIR] [-t TAGS]
+
+buildrequires prints go(IMPORT) for everything needed to build and test the
+packages in DIR. The go_test_include, go_test_exclude and matching _glob macros
+are read from the environment variables GO_RPM_INCLUDE, GO_RPM_INCLUDE_GLOB,
+GO_RPM_EXCLUDE and GO_RPM_EXCLUDE_GLOB.
+
+requires prints "PACKAGE<tab>IMPORT" for every package listed in FILE.
+USAGE
+    exit 1
+}
+
+die() {
+    echo "go-dependencies: $*" >&2
+    exit 1
+}
+
+[[ $# -gt 0 ]] || usage
+mode=$1
+shift
+[[ $mode == buildrequires || $mode == requires ]] || usage
+
+import_path=""
+directory=.
+tags=""
+packages=""
+options=$(getopt -n "$0" -o i:C:t: -l import-path:,directory:,tags:,packages: -- "$@") || usage
+eval set -- "$options"
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        -i|--import-path) import_path=$2; shift 2 ;;
+        -C|--directory) directory=$2; shift 2 ;;
+        -t|--tags) tags=$2; shift 2 ;;
+        --packages) packages=$2; shift 2 ;;
+        --) shift; break ;;
+    esac
+done
+[[ $# -eq 0 && -n $import_path ]] || usage
+[[ $mode == buildrequires || -n $packages ]] || usage
+[[ -d $directory ]] || die "no such directory: $directory"
+directory=$(realpath "$directory")
+
+go=${GO_RPM_GO:-go}
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+# Show the tree at its import path. Go then recognizes the packages of the tree
+# and internal imports, but reads nothing from the rest of the system.
+mkdir -p "$work/gopath/src/$(dirname "$import_path")"
+ln -s "$directory" "$work/gopath/src/$import_path"
+cd "$work/gopath/src/$import_path"
+export GOPATH="$work/gopath" GO111MODULE=off GOPROXY=off GOTOOLCHAIN=local GOFLAGS='' GOWORK=off
+export CGO_ENABLED=1 GOOS=linux
+
+# One record per line: kind, package, value. "I" is an import of the package
+# itself and "T" an import of its tests.
+# shellcheck disable=SC2016
+format='{{$p := .ImportPath}}P	{{$p}}	{{.Name}}
+{{with .Error}}E	{{$p}}	{{printf "%q" .Err}}
+{{end}}{{range .Imports}}I	{{$p}}	{{.}}
+{{end}}{{range .TestImports}}T	{{$p}}	{{.}}
+{{end}}{{range .XTestImports}}T	{{$p}}	{{.}}
+{{end}}'
+
+# A noarch package serves all architectures, so use the union of their imports.
+scan() {
+    local arch
+    for arch in amd64 riscv64; do
+        GOARCH=$arch "$go" list -e -tags "$tags" -f "$format" "$@" >>"$work/records" ||
+            die "go list failed for $import_path on $arch"
+    done
+}
+
+: >"$work/records"
+scan ./...
+for arch in amd64 riscv64; do
+    GOARCH=$arch "$go" list std >>"$work/std" || die 'cannot list the standard library'
+done
+
+# Does $1 match one of the exact names $2 or globs $3?
+matches() {
+    local item
+    set -f
+    for item in $2; do
+        [[ $1 != "$item" ]] || { set +f; return 0; }
+    done
+    for item in $3; do
+        # shellcheck disable=SC2053
+        [[ $1 != $item ]] || { set +f; return 0; }
+    done
+    set +f
+    return 1
+}
+
+if [[ $mode == requires ]]; then
+    sort -u "$packages" >"$work/roots"
+else
+    include="${GO_RPM_INCLUDE:-}" include_glob="${GO_RPM_INCLUDE_GLOB:-}"
+    exclude="${GO_RPM_EXCLUDE:-}" exclude_glob="${GO_RPM_EXCLUDE_GLOB:-}"
+    # Select the packages that %check tests. Skipped packages often close a
+    # dependency cycle, so their own imports must not be pulled in either.
+    awk -F '\t' '$1 == "P" && !seen[$2]++ { print $2 }' "$work/records" |
+        while IFS= read -r package; do
+            if [[ -n $include$include_glob ]] && ! matches "$package" "$include" "$include_glob"; then
+                continue
+            fi
+            matches "$package" "$exclude" "$exclude_glob" || printf '%s\n' "$package"
+        done >"$work/roots"
+fi
+
+# Follow imports inside the tree and print those that leave it. In requires
+# mode a listed package is a capability of its own and ends the walk; the
+# subpackage that ships it is unknown here.
+resolve() {
+    awk -F '\t' -v mode="$mode" -v root="$import_path" '
+        FILENAME == ARGV[1] { std[$1] = 1; next }
+        FILENAME == ARGV[2] { roots[$1] = 1; next }
+        $1 == "P" { known[$2] = 1; next }
+        $1 == "I" && !dup[$0]++ { imports[$2] = imports[$2] "\t" $3; next }
+        $1 == "T" && !dup[$0]++ { tests[$2] = tests[$2] "\t" $3; next }
+        function walk(list, origin,    parts, count, i, name) {
+            count = split(list, parts, "\t")
+            for (i = 1; i <= count; i++) {
+                name = parts[i]
+                if (name == "" || name == "C" || name in std) continue
+                if (index(name, root "/") == 1 && index(name, "/vendor/")) continue
+                if ((origin, name) in visited) continue
+                visited[origin, name] = 1
+                if (mode == "requires" && name in roots) {
+                    if (name != origin) print origin "\t" name
+                } else if (name in known) {
+                    walk(imports[name], origin)
+                } else {
+                    print origin "\t" name
+                }
+            }
+        }
+        END {
+            for (package in roots) {
+                origin = mode == "requires" ? package : "-"
+                walk(imports[package], origin)
+                if (mode == "buildrequires") walk(tests[package], origin)
+            }
+        }
+    ' "$work/std" "$work/roots" "$work/records" | sort -u >"$work/result"
+}
+
+# "./..." skips testdata and similar directories, but packages may import them.
+: >"$work/extra-done"
+while :; do
+    resolve
+    cut -f 2 "$work/result" | sort -u | while IFS= read -r name; do
+        if [[ $name == "$import_path"/* && -d ./${name#"$import_path"/} ]]; then
+            printf '%s\n' "$name"
+        fi
+    done | comm -23 - "$work/extra-done" >"$work/extra"
+    [[ -s $work/extra ]] || break
+    sort -u "$work/extra" "$work/extra-done" -o "$work/extra-done"
+    mapfile -t extra <"$work/extra"
+    scan "${extra[@]}"
+done
+
+awk -F '\t' '$1 == "E" && !seen[$2]++ { print "go-dependencies: package error: " $2 ": " $3 }' "$work/records" >&2
+
+while IFS=$'\t' read -r _ name; do
+    [[ $name =~ ^[A-Za-z0-9][A-Za-z0-9._~+/-]*$ ]] || die "unsupported import path: $name"
+done <"$work/result"
+
+if [[ $mode == requires ]]; then
+    cat "$work/result"
+else
+    cut -f 2 "$work/result" | sort -u | sed 's/.*/go(&)/'
+fi

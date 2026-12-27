@@ -66,7 +66,7 @@ prepare_case() {
     for entry in "$system_rpmconfig"/*; do
         entry_name=${entry##*/}
         case $entry_name in
-            go-rpm-integration|macros.d|fileattrs) continue ;;
+            go-rpm-*|macros.d|fileattrs) continue ;;
         esac
         ln -s "$entry" "$case_dir/rpmconfig/$entry_name"
     done
@@ -78,7 +78,7 @@ prepare_case() {
     done
     # Exercise the source-tree implementation without loading host Go macros.
     # This does not replace integration testing of an installed macro RPM.
-    install -m 0755 "$repository/go-rpm-integration" "$case_dir/rpmconfig/go-rpm-integration"
+    install -m 0755 "$repository"/go-rpm-* "$case_dir/rpmconfig/"
     install -m 0644 "$repository/go.attr" "$case_dir/rpmconfig/fileattrs/go.attr"
     install -m 0644 "$repository"/macros.* "$case_dir/rpmconfig/macros.d/"
     mkdir -p "$case_dir/rpmbuild"/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}

@@ -9,3 +9,4 @@
 %__go_path              ^%{gopath}/src/.+/.goipath$
 %__go_flags             path
 %__go_provides          %{_rpmconfigdir}/go-rpm-integration provides --prefix "%{buildroot}" --go-path "%{gopath}"
+%__go_requires          %{_rpmconfigdir}/go-rpm-integration requires --prefix "%{buildroot}" --go-path "%{gopath}"
