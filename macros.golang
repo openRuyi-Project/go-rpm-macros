@@ -131,11 +131,19 @@
     # and test-only directories do not provide an ordinary importable package. \
     # Quoted error text escapes embedded newlines to keep one record per package. \
     # Capture the command status separately: a partial list is not a valid scan. \
-    if %__go list -e -f '{{if .Error}}error|{{.ImportPath}}|{{printf "%q" .Error.Err}}{{else if eq .Name "main"}}main|{{.ImportPath}}{{else if not (or .GoFiles .CgoFiles .SFiles)}}nosource|{{.ImportPath}}{{else}}package|{{.ImportPath}}{{end}}' "$_go_import_path/..." >"$_go_list_file" ; then \
-      _go_list_rc=0 ; \
-    else \
-      _go_list_rc=$? ; \
-    fi ; \
+    # A noarch package serves all architectures, so a package that any of them can \
+    # import gets a marker. Set cgo explicitly: Go disables it for a foreign GOARCH. \
+    _go_list_rc=0 ; \
+    for _go_arch in amd64 riscv64; do \
+      GOOS=linux GOARCH=$_go_arch CGO_ENABLED="${CGO_ENABLED:-1}" %__go list -e -f '{{if .Error}}error|{{.ImportPath}}|{{printf "%q" .Error.Err}}{{else if eq .Name "main"}}main|{{.ImportPath}}{{else if not (or .GoFiles .CgoFiles .SFiles)}}nosource|{{.ImportPath}}{{else}}package|{{.ImportPath}}{{end}}' "$_go_import_path/..." >>"$_go_list_file.all" || { _go_list_rc=$? ; break ; } ; \
+    done ; \
+    # Keep one record per package: importable wins over the reasons to skip it. \
+    %__awk -F '|' ' \
+      BEGIN { rank["package"] = 4; rank["main"] = 3; rank["error"] = 2; rank["nosource"] = 1 } \
+      !($2 in best) { order[++count] = $2 } \
+      rank[$1] > best[$2] { best[$2] = rank[$1]; line[$2] = $0 } \
+      END { for (i = 1; i <= count; i++) print line[order[i]] } \
+    ' "$_go_list_file.all" >"$_go_list_file" || exit 1 ; \
     _go_packages=0 ; \
     _go_markers=0 ; \
     _go_skipped_main=0 ; \
@@ -278,15 +286,20 @@
 # It covers the packages that %check tests: go_test_include, go_test_exclude
 # and their _glob variants apply, and nothing is printed for a skipped package
 # unless a tested one imports it. Dependencies need not be installed.
+# As in %check, GO_TEST_INCLUDE_GLOB and GO_TEST_EXCLUDE_GLOB in the environment
+# replace the _glob macros. A variable exported in %check is not visible here;
+# prefer the macros, or export it in %generate_buildrequires too.
+# Export CGO_ENABLED=0 there to resolve the pure Go files of a package that is
+# built without cgo; use that section instead of %generate_buildrequires_go then.
 #   -i IMPORT_PATH  import path of the tree, default %{go_import_path}
 #   -C DIR          subdirectory that holds the tree
 #   -t TAGS         comma-separated build tags
 %go_generate_buildrequires(-) %{shrink:
   GO_RPM_GO="%{__go}"
   GO_RPM_INCLUDE="%{?go_test_include}"
-  GO_RPM_INCLUDE_GLOB="%{?go_test_include_glob}"
+  GO_RPM_INCLUDE_GLOB="${GO_TEST_INCLUDE_GLOB:-%{?go_test_include_glob}}"
   GO_RPM_EXCLUDE="%{?go_test_exclude}"
-  GO_RPM_EXCLUDE_GLOB="%{?go_test_exclude_glob}"
+  GO_RPM_EXCLUDE_GLOB="${GO_TEST_EXCLUDE_GLOB:-%{?go_test_exclude_glob}}"
   %{_rpmconfigdir}/go-rpm-dependencies buildrequires -i "%{go_import_path}" %**
 }
 

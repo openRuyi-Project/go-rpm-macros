@@ -56,6 +56,16 @@ source_file cycle/c_test.go cycle ext.test/cycletest
 source_file needed/n.go needed ext.test/needed
 source_file needed/n_test.go needed ext.test/neededtest
 source_file user/u.go user "$root/needed" "$root/elsewhere"
+# Only one architecture has each half of this chain, so nothing needs the end.
+source_file chain/c_amd64.go chain "$root/internal/half" ext.test/chain
+source_file internal/half/h.go half
+source_file internal/half/h_riscv64.go half ext.test/unreachable
+source_file only/amd/o_amd64.go amd ext.test/onlyamd
+source_file only/riscv/o_riscv64.go riscv ext.test/onlyriscv
+source_file native/n_cgo.go native ext.test/withcgo
+source_file native/n_nocgo.go native ext.test/withoutcgo
+sed -i '1i //go:build cgo\n' "$tree/native/n_cgo.go"
+sed -i '1i //go:build !cgo\n' "$tree/native/n_nocgo.go"
 tar -C "$work" -czf "$work/sources/project-1.0.tar.gz" project-1.0
 
 rpmconfig=$(rpm --eval '%{_rpmconfigdir}')
@@ -126,6 +136,10 @@ build() {
         "$work/specs/$1.spec" >"$work/log" 2>&1
 }
 
+go_provides() {
+    rpm -qp --provides "$1" | grep '^go(' | sort || :
+}
+
 go_requires() {
     rpm -qp --requires "$1" | grep '^go(' | sort || :
 }
@@ -141,6 +155,7 @@ buildrequires() {
 # Everything but other platforms and disabled build tags is a BuildRequires.
 spec all '' ''
 expect 'all BuildRequires' "go($root/elsewhere)
+go(ext.test/chain)
 go(ext.test/command)
 go(ext.test/cycle)
 go(ext.test/cycletest)
@@ -149,15 +164,40 @@ go(ext.test/helper)
 go(ext.test/internal)
 go(ext.test/needed)
 go(ext.test/neededtest)
+go(ext.test/onlyamd)
+go(ext.test/onlyriscv)
 go(ext.test/riscv)
 go(ext.test/root/pkg)
 go(ext.test/testonly)
+go(ext.test/unreachable)
+go(ext.test/withcgo)
 go(ext.test/xtest)" "$(buildrequires all)"
+
+# The environment chooses between the cgo and pure Go files, as it does for go.
+spec pure '' '' "%generate_buildrequires
+export CGO_ENABLED=0
+%go_generate_buildrequires -i $root/native -C native"
+expect 'pure Go BuildRequires' 'go(ext.test/withoutcgo)' "$(buildrequires pure)"
+
+# %check prefers these variables to the macros, so the generator must as well.
+spec environment "%define go_test_include_glob $root/cycle*
+%define go_test_exclude_glob $root/needed*" ''
+expect 'environment BuildRequires' 'go(ext.test/needed)
+go(ext.test/neededtest)' "$(GO_TEST_INCLUDE_GLOB="$root/needed* $root/cycle*" \
+    GO_TEST_EXCLUDE_GLOB="$root/cycle*" buildrequires environment)"
+
+# A dependency must be reachable on a single architecture.
+spec chain "%define go_test_include $root/chain" ''
+expect 'chain BuildRequires' 'go(ext.test/chain)' "$(buildrequires chain)"
 
 # A skipped package contributes only what a tested package imports from it.
 spec excluded "%define go_test_exclude_glob %{shrink:
     $root/cycle*
     $root/cmd/*
+    $root/chain
+    $root/internal/half
+    $root/only/*
+    $root/native
 }
 %define go_test_exclude $root/needed" '-t special'
 expect 'excluded BuildRequires' "go($root/elsewhere)
@@ -189,13 +229,25 @@ grep -qE '^%generate_buildrequires' "$work/specs/one-line.spec" || fail 'one-lin
 build all -bb || fail 'all: build failed'
 expect 'main Requires' "go($root/elsewhere)
 go($root/internal/a)
+go($root/internal/half)
 go($root/needed)
+go(ext.test/chain)
 go(ext.test/helper)
 go(ext.test/internal)
 go(ext.test/needed)
+go(ext.test/onlyamd)
+go(ext.test/onlyriscv)
 go(ext.test/riscv)
-go(ext.test/root/pkg)" "$(go_requires "$work"/top/RPMS/noarch/all-1.0-1.noarch.rpm)"
+go(ext.test/root/pkg)
+go(ext.test/unreachable)
+go(ext.test/withcgo)" "$(go_requires "$work"/top/RPMS/noarch/all-1.0-1.noarch.rpm)"
 expect 'subpackage Requires' "go($root)
 go(ext.test/cycle)" "$(go_requires "$work"/top/RPMS/noarch/all-cycle-1.0-1.noarch.rpm)"
+
+# The package is noarch, so both architectures must offer the same capabilities.
+for name in amd riscv; do
+    go_provides "$work"/top/RPMS/noarch/all-1.0-1.noarch.rpm | grep -qxF "go($root/only/$name) = 1.0" ||
+        fail "all: missing Provides for the $name-only package"
+done
 
 printf 'All dependency tests passed.\n'
