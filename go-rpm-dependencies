@@ -21,6 +21,9 @@ are read from the environment variables GO_RPM_INCLUDE, GO_RPM_INCLUDE_GLOB,
 GO_RPM_EXCLUDE and GO_RPM_EXCLUDE_GLOB.
 
 requires prints "PACKAGE<tab>IMPORT" for every package listed in FILE.
+
+Both use the union of the dependencies on amd64 and riscv64. Files that need cgo
+are included unless CGO_ENABLED=0 is set in the environment.
 USAGE
     exit 1
 }
@@ -65,7 +68,9 @@ mkdir -p "$work/gopath/src/$(dirname "$import_path")"
 ln -s "$directory" "$work/gopath/src/$import_path"
 cd "$work/gopath/src/$import_path"
 export GOPATH="$work/gopath" GO111MODULE=off GOPROXY=off GOTOOLCHAIN=local GOFLAGS='' GOWORK=off
-export CGO_ENABLED=1 GOOS=linux
+# Go would disable cgo for a foreign GOARCH, so do not leave this unset.
+export CGO_ENABLED="${CGO_ENABLED:-1}" GOOS=linux
+architectures=(amd64 riscv64)
 
 # One record per line: kind, package, value. "I" is an import of the package
 # itself and "T" an import of its tests.
@@ -77,19 +82,19 @@ format='{{$p := .ImportPath}}P	{{$p}}	{{.Name}}
 {{end}}{{range .XTestImports}}T	{{$p}}	{{.}}
 {{end}}'
 
-# A noarch package serves all architectures, so use the union of their imports.
+# A noarch package serves all architectures. Keep their records apart, because a
+# chain of imports only counts if a single architecture has all of it.
 scan() {
     local arch
-    for arch in amd64 riscv64; do
-        GOARCH=$arch "$go" list -e -tags "$tags" -f "$format" "$@" >>"$work/records" ||
+    for arch in "${architectures[@]}"; do
+        GOARCH=$arch "$go" list -e -tags "$tags" -f "$format" "$@" >>"$work/records.$arch" ||
             die "go list failed for $import_path on $arch"
     done
 }
 
-: >"$work/records"
 scan ./...
-for arch in amd64 riscv64; do
-    GOARCH=$arch "$go" list std >>"$work/std" || die 'cannot list the standard library'
+for arch in "${architectures[@]}"; do
+    GOARCH=$arch "$go" list std >"$work/std.$arch" || die 'cannot list the standard library'
 done
 
 # Does $1 match one of the exact names $2 or globs $3?
@@ -114,7 +119,7 @@ else
     exclude="${GO_RPM_EXCLUDE:-}" exclude_glob="${GO_RPM_EXCLUDE_GLOB:-}"
     # Select the packages that %check tests. Skipped packages often close a
     # dependency cycle, so their own imports must not be pulled in either.
-    awk -F '\t' '$1 == "P" && !seen[$2]++ { print $2 }' "$work/records" |
+    awk -F '\t' '$1 == "P" && !seen[$2]++ { print $2 }' "$work"/records.* |
         while IFS= read -r package; do
             if [[ -n $include$include_glob ]] && ! matches "$package" "$include" "$include_glob"; then
                 continue
@@ -123,10 +128,17 @@ else
         done >"$work/roots"
 fi
 
-# Follow imports inside the tree and print those that leave it. In requires
-# mode a listed package is a capability of its own and ends the walk; the
-# subpackage that ships it is unknown here.
+# Follow imports inside the tree on each architecture and print those that leave
+# it. In requires mode a listed package is a capability of its own and ends the
+# walk; the subpackage that ships it is unknown here.
 resolve() {
+    local arch
+    for arch in "${architectures[@]}"; do
+        resolve_on "$arch"
+    done | sort -u >"$work/result"
+}
+
+resolve_on() {
     awk -F '\t' -v mode="$mode" -v root="$import_path" '
         FILENAME == ARGV[1] { std[$1] = 1; next }
         FILENAME == ARGV[2] { roots[$1] = 1; next }
@@ -157,7 +169,7 @@ resolve() {
                 if (mode == "buildrequires") walk(tests[package], origin)
             }
         }
-    ' "$work/std" "$work/roots" "$work/records" | sort -u >"$work/result"
+    ' "$work/std.$1" "$work/roots" "$work/records.$1"
 }
 
 # "./..." skips testdata and similar directories, but packages may import them.
@@ -175,7 +187,7 @@ while :; do
     scan "${extra[@]}"
 done
 
-awk -F '\t' '$1 == "E" && !seen[$2]++ { print "go-dependencies: package error: " $2 ": " $3 }' "$work/records" >&2
+awk -F '\t' '$1 == "E" && !seen[$2]++ { print "go-dependencies: package error: " $2 ": " $3 }' "$work"/records.* >&2
 
 while IFS=$'\t' read -r _ name; do
     [[ $name =~ ^[A-Za-z0-9][A-Za-z0-9._~+/-]*$ ]] || die "unsupported import path: $name"
